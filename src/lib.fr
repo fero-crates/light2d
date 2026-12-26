@@ -1,0 +1,177 @@
+//! 2D dynamic lighting primitives: point lights, directional searchlight cones, feathered
+//! segment lights (lasers/arcs), day/night ambient curves, weather atmosphere dimming, and
+//! 2D DDA tile-grid line-of-sight shadow casting.
+//!
+//! # Quick Start
+//! ```fero
+//! use light2d::{Light2d, ambient_daylight, has_line_of_sight};
+//!
+//! let p = Light2d::point(10.0, 10.0, 6.0, 0xfbbf24, 1.2);
+//! assert_eq!(p.radius(), 6.0);
+//! let amb = ambient_daylight(0.5, 1.0);
+//! assert!(amb[0] > 0.5);
+//! let clear = has_line_of_sight(0.5, 0.5, 4.5, 0.5, |_, _| false);
+//! assert!(clear);
+//! ```
+
+#![deny(missing_docs)]
+
+/// GPU-friendly packed 2D light descriptor (48 bytes, 3x `vec4<f32>`).
+///
+/// Supports point lights (`extra[0] == 0.0`), searchlight cones (`extra[0] > 0.0`), and
+/// feathered segment lights (`extra[1] == 2.0`, using `place.xy` to `extra.zw`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct Light2d {
+    /// `[x, y, radius, inner_falloff]`
+    pub place: [f32; 4],
+    /// `[r * intensity, g * intensity, b * intensity, cone_angle_rad]`
+    pub color: [f32; 4],
+    /// `[cone_half_angle_or_0, mode (0=point, 1=cone, 2=segment), seg_x2, seg_y2]`
+    pub extra: [f32; 4],
+}
+
+impl Light2d {
+    /// Creates an omnidirectional 2D point light.
+    pub fn point(x: f32, y: f32, radius: f32, hex_rgb: u32, intensity: f32) -> Light2d {
+        let [r, g, b] = unpack_rgb(hex_rgb);
+        Light2d {
+            place: [x, y, radius, 0.0],
+            color: [r * intensity, g * intensity, b * intensity, 0.0],
+            extra: [0.0; 4],
+        }
+    }
+
+    /// Creates a directional cone light (e.g. searchlight or vehicle headlamp).
+    pub fn cone(
+        x: f32,
+        y: f32,
+        radius: f32,
+        angle: f32,
+        half_angle: f32,
+        hex_rgb: u32,
+        intensity: f32,
+    ) -> Light2d {
+        let [r, g, b] = unpack_rgb(hex_rgb);
+        Light2d {
+            place: [x, y, radius, 0.0],
+            color: [r * intensity, g * intensity, b * intensity, angle],
+            extra: [half_angle, 1.0, 0.0, 0.0],
+        }
+    }
+
+    /// Creates a smooth feathered line-segment light (e.g. laser beam or electric arc).
+    pub fn segment(
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        radius: f32,
+        hex_rgb: u32,
+        intensity: f32,
+    ) -> Light2d {
+        let [r, g, b] = unpack_rgb(hex_rgb);
+        Light2d {
+            place: [x1, y1, radius, 0.0],
+            color: [r * intensity, g * intensity, b * intensity, 0.0],
+            extra: [0.0, 2.0, x2, y2],
+        }
+    }
+
+    /// Returns the influence radius of this light.
+    pub fn radius(&self) -> f32 {
+        self.place[2]
+    }
+}
+
+/// Dual-Kawase HDR bloom configuration.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct BloomConfig {
+    /// Luminance threshold above which pixels contribute to bloom.
+    pub threshold: f32,
+    /// Composite bloom intensity multiplier.
+    pub intensity: f32,
+    /// Number of downsample/upsample Kawase passes.
+    pub passes: u32,
+}
+
+impl Default for BloomConfig {
+    fn default() -> BloomConfig {
+        BloomConfig {
+            threshold: 0.78,
+            intensity: 0.55,
+            passes: 3,
+        }
+    }
+}
+
+/// Unpacks a `0xRRGGBB` integer into normalized linear `[r, g, b]`.
+pub fn unpack_rgb(hex: u32) -> [f32; 3] {
+    [
+        ((hex >> 16) & 0xff) as f32 / 255.0,
+        ((hex >> 8) & 0xff) as f32 / 255.0,
+        (hex & 0xff) as f32 / 255.0,
+    ]
+}
+
+/// Computes warm dawn/dusk + cool night ambient RGB tint from `daylight` (`0..=1`) and
+/// `weather_dim`.
+pub fn ambient_daylight(daylight: f32, weather_dim: f32) -> [f32; 4] {
+    let d = daylight.clamp(0.0, 1.0);
+    let mix = |a: f32, b: f32| a + (b - a) * d;
+    let gold = (1.0 - (d * 2.0 - 1.0).abs()) * 0.22;
+    [
+        (mix(0.17, 1.0) + gold) * weather_dim,
+        (mix(0.22, 0.99) + gold * 0.35) * weather_dim,
+        (mix(0.38, 0.95) - gold * 0.30) * weather_dim,
+        d,
+    ]
+}
+
+/// Checks 2D tile-grid line of sight from `(x0, y0)` to `(x1, y1)` using supercover stepping.
+///
+/// `opaque(tx, ty)` should return `true` for tiles that cast shadows (walls, mountains).
+pub fn has_line_of_sight(
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    mut opaque: impl FnMut(i32, i32) -> bool,
+) -> bool {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let steps = (dx.abs().max(dy.abs()) * 2.0).ceil() as i32;
+    if steps <= 1 {
+        return true;
+    }
+    let sx = dx / steps as f32;
+    let sy = dy / steps as f32;
+    for k in 1..steps {
+        let tx = (x0 + sx * k as f32).floor() as i32;
+        let ty = (y0 + sy * k as f32).floor() as i32;
+        if opaque(tx, ty) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lights_ambient_and_raycast_shadows() {
+        let seg = Light2d::segment(0.0, 0.0, 5.0, 0.0, 2.0, 0x38bdf8, 1.5);
+        assert_eq!(seg.extra[1], 2.0);
+        assert_eq!(seg.extra[2], 5.0);
+
+        let night = ambient_daylight(0.0, 1.0);
+        let noon = ambient_daylight(1.0, 1.0);
+        assert!(night[2] > night[0]); // cool night blue
+        assert!(noon[0] > 0.95);
+
+        assert!(!has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 3));
+        assert!(has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 9));
+    }
+}

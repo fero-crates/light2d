@@ -1,0 +1,12 @@
+[package]
+name = "light2d"
+version = "0.1.0"
+description = "2D dynamic lighting descriptors, feathered segment lights, ambient day/night curves, tile raycast shadows, and Dual-Kawase bloom settings"
+license = "MIT"
+repository = "https://github.com/fero-crates/light2d"
+authors = ["Fero Contributors"]
+categories = ["game-development", "rendering"]
+keywords = ["lighting", "2d-light", "bloom", "shadows", "game"]
+
+[dependencies]
+math = "0.2.1"

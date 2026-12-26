@@ -1,0 +1,19 @@
+//! Benchmarks for `light2d`.
+
+use light2d::{Light2d, has_line_of_sight};
+
+#[bench]
+fn bench_raycast_shadows() {
+    let mut visible = 0usize;
+    for y in 0..40 {
+        for x in 0..40 {
+            if has_line_of_sight(20.5, 20.5, x as f32 + 0.5, y as f32 + 0.5, |tx, ty| {
+                tx == 15 && ty > 10 && ty < 30
+            }) {
+                visible += 1;
+            }
+        }
+    }
+    let _ = Light2d::point(20.5, 20.5, 14.0, 0xffffff, 1.0);
+    assert!(visible > 0);
+}
