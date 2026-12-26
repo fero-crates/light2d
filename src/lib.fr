@@ -1,48 +1,92 @@
-//! 2D dynamic lighting primitives: point lights, directional searchlight cones, feathered
-//! segment lights (lasers/arcs), day/night ambient curves, weather atmosphere dimming, and
-//! 2D DDA tile-grid line-of-sight shadow casting.
+//! 2D dynamic lighting primitives: GPU-packed point lights, directional searchlight cones,
+//! feathered segment lights (lasers/arcs), day/night ambient curves with weather dimming,
+//! sRGB-to-linear hex color conversion, Dual-Kawase HDR bloom settings, and exact 2D supercover
+//! DDA tile-grid line-of-sight shadow casting.
 //!
 //! # Quick Start
 //! ```fero
-//! use light2d::{Light2d, ambient_daylight, has_line_of_sight};
+//! use light2d::{AmbientLight, BloomConfig, Light2d, LightKind, shadow};
 //!
-//! let p = Light2d::point(10.0, 10.0, 6.0, 0xfbbf24, 1.2);
-//! assert_eq!(p.radius(), 6.0);
-//! let amb = ambient_daylight(0.5, 1.0);
-//! assert!(amb[0] > 0.5);
-//! let clear = has_line_of_sight(0.5, 0.5, 4.5, 0.5, |_, _| false);
+//! let torch = Light2d::point(10.0, 10.0, 6.0, 0xfbbf24, 1.2).with_inner_falloff(0.25);
+//! assert_eq!(torch.kind(), LightKind::Point);
+//! assert_eq!(torch.radius(), 6.0);
+//!
+//! let amb = AmbientLight::daylight(0.5, 1.0);
+//! assert!(amb.rgb[0] > 0.5);
+//! assert_eq!(amb.daylight, 0.5);
+//!
+//! let bloom = BloomConfig::default();
+//! assert!(bloom.passes >= 1);
+//!
+//! let clear = shadow::has_line_of_sight(0.5, 0.5, 4.5, 0.5, |_, _| false);
 //! assert!(clear);
 //! ```
 
 #![deny(missing_docs)]
 
-/// GPU-friendly packed 2D light descriptor (48 bytes, 3x `vec4<f32>`).
+use std::f32::consts::PI;
+
+const MODE_POINT: f32 = 0.0;
+const MODE_CONE: f32 = 1.0;
+const MODE_SEGMENT: f32 = 2.0;
+
+/// Discriminator for the geometry of a [`Light2d`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LightKind {
+    /// Omnidirectional 2D point light (`extra[1] == 0.0`).
+    Point,
+    /// Directional cone light such as a searchlight or headlamp (`extra[1] == 1.0`).
+    Cone,
+    /// Feathered line-segment light such as a laser beam or arc (`extra[1] == 2.0`).
+    Segment,
+}
+
+/// GPU-friendly packed 2D light descriptor (48 bytes, three `vec4<f32>` registers).
 ///
-/// Supports point lights (`extra[0] == 0.0`), searchlight cones (`extra[0] > 0.0`), and
-/// feathered segment lights (`extra[1] == 2.0`, using `place.xy` to `extra.zw`).
+/// The geometry mode is encoded in `extra[1]` (`0.0` = [`LightKind::Point`], `1.0` =
+/// [`LightKind::Cone`], `2.0` = [`LightKind::Segment`]):
+///
+/// - `place`: `[x, y, radius, inner_falloff]`
+/// - `color`: `[r * intensity, g * intensity, b * intensity, cone_angle_rad]`
+/// - `extra`: `[cone_half_angle_rad, mode, seg_x2, seg_y2]`
+///
+/// RGB channels populated from hex constructors are converted from sRGB to linear light space
+/// via [`color::unpack_linear_rgb`] before scaling by `intensity`.
+///
+/// # Examples
+/// ```fero
+/// use light2d::{Light2d, LightKind};
+///
+/// let lamp = Light2d::cone(4.0, 8.0, 12.0, 0.0, 0.35, 0xfff3c4, 1.5).with_inner_falloff(0.2);
+/// assert_eq!(lamp.kind(), LightKind::Cone);
+/// assert_eq!(lamp.position(), [4.0, 8.0]);
+/// assert_eq!(lamp.radius(), 12.0);
+/// assert_eq!(lamp.inner_falloff(), 0.2);
+/// ```
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Light2d {
-    /// `[x, y, radius, inner_falloff]`
-    pub place: [f32; 4],
-    /// `[r * intensity, g * intensity, b * intensity, cone_angle_rad]`
-    pub color: [f32; 4],
-    /// `[cone_half_angle_or_0, mode (0=point, 1=cone, 2=segment), seg_x2, seg_y2]`
-    pub extra: [f32; 4],
+    place: [f32; 4],
+    color: [f32; 4],
+    extra: [f32; 4],
 }
 
 impl Light2d {
-    /// Creates an omnidirectional 2D point light.
+    /// Creates an omnidirectional 2D point light at `(x, y)` with linear RGB unpacked from
+    /// sRGB `0xRRGGBB` `hex_rgb`.
     pub fn point(x: f32, y: f32, radius: f32, hex_rgb: u32, intensity: f32) -> Light2d {
-        let [r, g, b] = unpack_rgb(hex_rgb);
+        let [r, g, b] = color::unpack_linear_rgb(hex_rgb);
+        let rad = sanitize_non_neg(radius);
+        let power = sanitize_non_neg(intensity);
         Light2d {
-            place: [x, y, radius, 0.0],
-            color: [r * intensity, g * intensity, b * intensity, 0.0],
-            extra: [0.0; 4],
+            place: [x, y, rad, 0.0],
+            color: [r * power, g * power, b * power, 0.0],
+            extra: [0.0, MODE_POINT, 0.0, 0.0],
         }
     }
 
-    /// Creates a directional cone light (e.g. searchlight or vehicle headlamp).
+    /// Creates a directional cone light (e.g. searchlight or vehicle headlamp) aimed along
+    /// `angle` radians with half-spread `half_angle` radians (clamped to `0.0..=PI`).
     pub fn cone(
         x: f32,
         y: f32,
@@ -52,15 +96,23 @@ impl Light2d {
         hex_rgb: u32,
         intensity: f32,
     ) -> Light2d {
-        let [r, g, b] = unpack_rgb(hex_rgb);
+        let [r, g, b] = color::unpack_linear_rgb(hex_rgb);
+        let rad = sanitize_non_neg(radius);
+        let power = sanitize_non_neg(intensity);
+        let half = if half_angle.is_finite() {
+            half_angle.clamp(0.0, PI)
+        } else {
+            0.0
+        };
         Light2d {
-            place: [x, y, radius, 0.0],
-            color: [r * intensity, g * intensity, b * intensity, angle],
-            extra: [half_angle, 1.0, 0.0, 0.0],
+            place: [x, y, rad, 0.0],
+            color: [r * power, g * power, b * power, angle],
+            extra: [half, MODE_CONE, 0.0, 0.0],
         }
     }
 
-    /// Creates a smooth feathered line-segment light (e.g. laser beam or electric arc).
+    /// Creates a smooth feathered line-segment light (e.g. laser beam or electric arc) from
+    /// `(x1, y1)` to `(x2, y2)`.
     pub fn segment(
         x1: f32,
         y1: f32,
@@ -70,17 +122,150 @@ impl Light2d {
         hex_rgb: u32,
         intensity: f32,
     ) -> Light2d {
-        let [r, g, b] = unpack_rgb(hex_rgb);
+        let [r, g, b] = color::unpack_linear_rgb(hex_rgb);
+        let rad = sanitize_non_neg(radius);
+        let power = sanitize_non_neg(intensity);
         Light2d {
-            place: [x1, y1, radius, 0.0],
-            color: [r * intensity, g * intensity, b * intensity, 0.0],
-            extra: [0.0, 2.0, x2, y2],
+            place: [x1, y1, rad, 0.0],
+            color: [r * power, g * power, b * power, 0.0],
+            extra: [0.0, MODE_SEGMENT, x2, y2],
         }
+    }
+
+    /// Sets the normalized inner falloff fraction (`place[3]`), clamped to `0.0..=1.0`.
+    pub fn with_inner_falloff(mut self, inner_falloff: f32) -> Light2d {
+        self.place[3] = sanitize_unit(inner_falloff);
+        self
+    }
+
+    /// Replaces the light's linear RGB channels with `[r, g, b]` scaled by `intensity`,
+    /// preserving the light's geometry and cone angle.
+    pub fn with_linear_rgb(mut self, rgb: [f32; 3], intensity: f32) -> Light2d {
+        let power = sanitize_non_neg(intensity);
+        self.color[0] = sanitize_non_neg(rgb[0]) * power;
+        self.color[1] = sanitize_non_neg(rgb[1]) * power;
+        self.color[2] = sanitize_non_neg(rgb[2]) * power;
+        self
+    }
+
+    /// Returns the geometry kind of this light.
+    pub fn kind(&self) -> LightKind {
+        if self.extra[1] == MODE_CONE {
+            LightKind::Cone
+        } else if self.extra[1] == MODE_SEGMENT {
+            LightKind::Segment
+        } else {
+            LightKind::Point
+        }
+    }
+
+    /// Returns the primary light origin `[x, y]`.
+    pub fn position(&self) -> [f32; 2] {
+        [self.place[0], self.place[1]]
     }
 
     /// Returns the influence radius of this light.
     pub fn radius(&self) -> f32 {
         self.place[2]
+    }
+
+    /// Returns the normalized inner falloff fraction in `0.0..=1.0`.
+    pub fn inner_falloff(&self) -> f32 {
+        self.place[3]
+    }
+
+    /// Returns the premultiplied linear `[r, g, b]` radiance.
+    pub fn color_rgb(&self) -> [f32; 3] {
+        [self.color[0], self.color[1], self.color[2]]
+    }
+
+    /// Returns the directional cone center angle in radians (`0.0` for non-cone lights).
+    pub fn cone_angle(&self) -> f32 {
+        self.color[3]
+    }
+
+    /// Returns the directional cone half-angle in radians (`0.0` for non-cone lights).
+    pub fn cone_half_angle(&self) -> f32 {
+        self.extra[0]
+    }
+
+    /// Returns the segment endpoint `[x2, y2]` (`[0.0, 0.0]` for non-segment lights).
+    pub fn segment_end(&self) -> [f32; 2] {
+        [self.extra[2], self.extra[3]]
+    }
+
+    /// Returns the packed `[x, y, radius, inner_falloff]` GPU register.
+    pub fn place(&self) -> [f32; 4] {
+        self.place
+    }
+
+    /// Returns the packed `[r * intensity, g * intensity, b * intensity, cone_angle_rad]`
+    /// GPU register.
+    pub fn color(&self) -> [f32; 4] {
+        self.color
+    }
+
+    /// Returns the packed `[cone_half_angle_rad, mode, seg_x2, seg_y2]` GPU register.
+    pub fn extra(&self) -> [f32; 4] {
+        self.extra
+    }
+
+    /// Returns all three packed `vec4<f32>` GPU registers `[place, color, extra]`.
+    pub fn to_raw(&self) -> [[f32; 4]; 3] {
+        [self.place, self.color, self.extra]
+    }
+}
+
+/// Ambient daylight RGB tint and clamped daylight factor (`[r, g, b, daylight]`).
+///
+/// Useful for driving a 2D lighting pass uniform buffer across dawn, noon, dusk, night,
+/// and overcast/storm weather transitions.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct AmbientLight {
+    /// Ambient RGB tint scaled by weather dimming.
+    pub rgb: [f32; 3],
+    /// Clamped daylight factor in `0.0..=1.0` (`0.0` = midnight, `0.5` = dawn/dusk, `1.0` = noon).
+    pub daylight: f32,
+}
+
+impl AmbientLight {
+    /// Computes warm dawn/dusk and cool night ambient tint from `daylight` (`0.0..=1.0`) and
+    /// `weather_dim` (`0.0..=1.0`).
+    ///
+    /// Both `daylight` and `weather_dim` are clamped to `0.0..=1.0`; non-finite inputs default
+    /// to `0.0`.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use light2d::AmbientLight;
+    ///
+    /// let night = AmbientLight::daylight(0.0, 1.0);
+    /// let noon = AmbientLight::daylight(1.0, 1.0);
+    /// assert!(night.rgb[2] > night.rgb[0]); // cool blue night tint
+    /// assert!(noon.rgb[0] > 0.95);
+    /// assert_eq!(noon.to_array()[3], 1.0);
+    /// ```
+    pub fn daylight(daylight: f32, weather_dim: f32) -> AmbientLight {
+        let d = sanitize_unit(daylight);
+        let dim = sanitize_unit(weather_dim);
+        let mix = |a: f32, b: f32| a + (b - a) * d;
+        let gold = (1.0 - (d * 2.0 - 1.0).abs()) * 0.22;
+        AmbientLight {
+            rgb: [
+                (mix(0.17, 1.0) + gold) * dim,
+                (mix(0.22, 0.99) + gold * 0.35) * dim,
+                (mix(0.38, 0.95) - gold * 0.30).max(0.0) * dim,
+            ],
+            daylight: d,
+        }
+    }
+
+    /// Packs this ambient light into a shader-ready `vec4<f32>`:
+    /// `[r, g, b, daylight]`, where the 4th component is the clamped daylight factor in
+    /// `0.0..=1.0`.
+    pub fn to_array(&self) -> [f32; 4] {
+        [self.rgb[0], self.rgb[1], self.rgb[2], self.daylight]
     }
 }
 
@@ -95,6 +280,17 @@ pub struct BloomConfig {
     pub passes: u32,
 }
 
+impl BloomConfig {
+    /// Creates a Dual-Kawase bloom configuration with sanitized non-negative parameters.
+    pub fn new(threshold: f32, intensity: f32, passes: u32) -> BloomConfig {
+        BloomConfig {
+            threshold: sanitize_non_neg(threshold),
+            intensity: sanitize_non_neg(intensity),
+            passes,
+        }
+    }
+}
+
 impl Default for BloomConfig {
     fn default() -> BloomConfig {
         BloomConfig {
@@ -105,55 +301,209 @@ impl Default for BloomConfig {
     }
 }
 
-/// Unpacks a `0xRRGGBB` integer into normalized linear `[r, g, b]`.
-pub fn unpack_rgb(hex: u32) -> [f32; 3] {
-    [
-        ((hex >> 16) & 0xff) as f32 / 255.0,
-        ((hex >> 8) & 0xff) as f32 / 255.0,
-        (hex & 0xff) as f32 / 255.0,
-    ]
-}
-
-/// Computes warm dawn/dusk + cool night ambient RGB tint from `daylight` (`0..=1`) and
-/// `weather_dim`.
-pub fn ambient_daylight(daylight: f32, weather_dim: f32) -> [f32; 4] {
-    let d = daylight.clamp(0.0, 1.0);
-    let mix = |a: f32, b: f32| a + (b - a) * d;
-    let gold = (1.0 - (d * 2.0 - 1.0).abs()) * 0.22;
-    [
-        (mix(0.17, 1.0) + gold) * weather_dim,
-        (mix(0.22, 0.99) + gold * 0.35) * weather_dim,
-        (mix(0.38, 0.95) - gold * 0.30) * weather_dim,
-        d,
-    ]
-}
-
-/// Checks 2D tile-grid line of sight from `(x0, y0)` to `(x1, y1)` using supercover stepping.
-///
-/// `opaque(tx, ty)` should return `true` for tiles that cast shadows (walls, mountains).
-pub fn has_line_of_sight(
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    mut opaque: impl FnMut(i32, i32) -> bool,
-) -> bool {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = (dx.abs().max(dy.abs()) * 2.0).ceil() as i32;
-    if steps <= 1 {
-        return true;
-    }
-    let sx = dx / steps as f32;
-    let sy = dy / steps as f32;
-    for k in 1..steps {
-        let tx = (x0 + sx * k as f32).floor() as i32;
-        let ty = (y0 + sy * k as f32).floor() as i32;
-        if opaque(tx, ty) {
-            return false;
+/// Color unpacking and sRGB-to-linear conversion utilities for 2D lighting.
+pub mod color {
+    /// Converts a single normalized sRGB channel (`0.0..=1.0`) to linear light space using the
+    /// IEC 61966-2-1 transfer function.
+    ///
+    /// Out-of-range values are clamped to `0.0..=1.0`; non-finite inputs return `0.0`.
+    pub fn srgb_to_linear(channel: f32) -> f32 {
+        if !channel.is_finite() {
+            return 0.0;
+        }
+        let c = channel.clamp(0.0, 1.0);
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
         }
     }
-    true
+
+    /// Unpacks a `0xRRGGBB` sRGB integer into normalized sRGB `[r, g, b]` in `0.0..=1.0`
+    /// without gamma conversion.
+    pub fn unpack_srgb(hex: u32) -> [f32; 3] {
+        [
+            ((hex >> 16) & 0xff) as f32 / 255.0,
+            ((hex >> 8) & 0xff) as f32 / 255.0,
+            (hex & 0xff) as f32 / 255.0,
+        ]
+    }
+
+    /// Unpacks a `0xRRGGBB` sRGB integer into linear-space `[r, g, b]` in `0.0..=1.0` using
+    /// [`srgb_to_linear`].
+    ///
+    /// # Examples
+    /// ```fero
+    /// use light2d::color;
+    ///
+    /// let white = color::unpack_linear_rgb(0xffffff);
+    /// assert!((white[0] - 1.0).abs() < 1e-6);
+    /// let mid = color::unpack_linear_rgb(0x808080);
+    /// assert!(mid[0] > 0.21 && mid[0] < 0.22);
+    /// ```
+    pub fn unpack_linear_rgb(hex: u32) -> [f32; 3] {
+        let [r, g, b] = unpack_srgb(hex);
+        [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)]
+    }
+}
+
+/// 2D tile-grid shadow casting and line-of-sight queries.
+pub mod shadow {
+    const MAX_COORD: f64 = 16_777_216.0;
+    const CORNER_EPS: f64 = 1e-9;
+
+    /// Checks 2D tile-grid line of sight from `(x0, y0)` to `(x1, y1)` using an exact
+    /// Amanatides–Woo supercover DDA traversal.
+    ///
+    /// `opaque(tx, ty)` should return `true` for shadow-casting tiles (walls, pillars, cliffs).
+    ///
+    /// # Semantics
+    /// - Neither the origin tile `floor(x0, y0)` nor the destination tile `floor(x1, y1)` is tested
+    ///   against `opaque`; only strictly intermediate tiles along the segment occlude.
+    /// - When a ray passes directly through a grid vertex, both orthogonal neighbor tiles touching
+    ///   that corner are tested so rays cannot corner-cut thin diagonal walls.
+    /// - Non-finite coordinates (`NaN`, `INFINITY`) or coordinates outside `[-16_777_216.0,
+    ///   16_777_216.0]` return `false`.
+    ///
+    /// # Examples
+    /// ```fero
+    /// use light2d::shadow::has_line_of_sight;
+    ///
+    /// // A thin diagonal wall at (1, 0) and (0, 1) blocks the diagonal ray.
+    /// let blocked = !has_line_of_sight(0.5, 0.5, 1.5, 1.5, |tx, ty| {
+    ///     (tx == 1 && ty == 0) || (tx == 0 && ty == 1)
+    /// });
+    /// assert!(blocked);
+    ///
+    /// // Open corridor has clear line of sight.
+    /// assert!(has_line_of_sight(0.5, 0.5, 5.5, 0.5, |tx, _| tx == 9));
+    /// ```
+    pub fn has_line_of_sight(
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        mut opaque: impl FnMut(i32, i32) -> bool,
+    ) -> bool {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+            return false;
+        }
+        let fx0 = x0 as f64;
+        let fy0 = y0 as f64;
+        let fx1 = x1 as f64;
+        let fy1 = y1 as f64;
+        if fx0.abs() > MAX_COORD
+            || fy0.abs() > MAX_COORD
+            || fx1.abs() > MAX_COORD
+            || fy1.abs() > MAX_COORD
+        {
+            return false;
+        }
+
+        let mut tx = fx0.floor() as i32;
+        let mut ty = fy0.floor() as i32;
+        let end_tx = fx1.floor() as i32;
+        let end_ty = fy1.floor() as i32;
+
+        if tx == end_tx && ty == end_ty {
+            return true;
+        }
+
+        let dx = fx1 - fx0;
+        let dy = fy1 - fy0;
+
+        let step_x: i32 = if dx > 0.0 {
+            1
+        } else if dx < 0.0 {
+            -1
+        } else {
+            0
+        };
+        let step_y: i32 = if dy > 0.0 {
+            1
+        } else if dy < 0.0 {
+            -1
+        } else {
+            0
+        };
+
+        let t_delta_x = if step_x != 0 {
+            1.0 / dx.abs()
+        } else {
+            f64::INFINITY
+        };
+        let t_delta_y = if step_y != 0 {
+            1.0 / dy.abs()
+        } else {
+            f64::INFINITY
+        };
+
+        let mut t_max_x = if step_x > 0 {
+            ((tx as f64 + 1.0) - fx0) * t_delta_x
+        } else if step_x < 0 {
+            (fx0 - tx as f64) * t_delta_x
+        } else {
+            f64::INFINITY
+        };
+        let mut t_max_y = if step_y > 0 {
+            ((ty as f64 + 1.0) - fy0) * t_delta_y
+        } else if step_y < 0 {
+            (fy0 - ty as f64) * t_delta_y
+        } else {
+            f64::INFINITY
+        };
+
+        while tx != end_tx || ty != end_ty {
+            let can_x = step_x != 0 && tx != end_tx;
+            let can_y = step_y != 0 && ty != end_ty;
+            if !can_x && !can_y {
+                break;
+            }
+            let next_x = if can_x { t_max_x } else { f64::INFINITY };
+            let next_y = if can_y { t_max_y } else { f64::INFINITY };
+            let next_t = next_x.min(next_y);
+            if next_t >= 1.0 - CORNER_EPS {
+                break;
+            }
+
+            if can_x && can_y && (next_x - next_y).abs() <= CORNER_EPS {
+                if opaque(tx + step_x, ty) || opaque(tx, ty + step_y) {
+                    return false;
+                }
+                tx += step_x;
+                ty += step_y;
+                t_max_x += t_delta_x;
+                t_max_y += t_delta_y;
+            } else if next_x < next_y {
+                tx += step_x;
+                t_max_x += t_delta_x;
+            } else {
+                ty += step_y;
+                t_max_y += t_delta_y;
+            }
+
+            if tx == end_tx && ty == end_ty {
+                break;
+            }
+            if opaque(tx, ty) {
+                return false;
+            }
+        }
+
+        true
+    }
+}
+
+fn sanitize_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -161,17 +511,117 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lights_ambient_and_raycast_shadows() {
-        let seg = Light2d::segment(0.0, 0.0, 5.0, 0.0, 2.0, 0x38bdf8, 1.5);
-        assert_eq!(seg.extra[1], 2.0);
-        assert_eq!(seg.extra[2], 5.0);
+    fn light_layout_and_kinds() {
+        assert_eq!(std::mem::size_of::<Light2d>(), 48);
 
-        let night = ambient_daylight(0.0, 1.0);
-        let noon = ambient_daylight(1.0, 1.0);
-        assert!(night[2] > night[0]); // cool night blue
-        assert!(noon[0] > 0.95);
+        let pt = Light2d::point(1.0, 2.0, 8.0, 0xffffff, 2.0).with_inner_falloff(0.3);
+        assert_eq!(pt.kind(), LightKind::Point);
+        assert_eq!(pt.position(), [1.0, 2.0]);
+        assert_eq!(pt.radius(), 8.0);
+        assert_eq!(pt.inner_falloff(), 0.3);
+        assert_eq!(pt.color_rgb(), [2.0, 2.0, 2.0]);
 
-        assert!(!has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 3));
-        assert!(has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 9));
+        // Zero half-angle cone still reports LightKind::Cone via extra[1] == 1.0.
+        let narrow_cone = Light2d::cone(3.0, 4.0, 10.0, 1.5, 0.0, 0xff0000, 1.0);
+        assert_eq!(narrow_cone.kind(), LightKind::Cone);
+        assert_eq!(narrow_cone.cone_angle(), 1.5);
+        assert_eq!(narrow_cone.cone_half_angle(), 0.0);
+        assert_eq!(narrow_cone.extra()[1], 1.0);
+
+        let seg = Light2d::segment(0.0, 0.0, 5.0, 2.0, 2.0, 0x38bdf8, 1.5);
+        assert_eq!(seg.kind(), LightKind::Segment);
+        assert_eq!(seg.segment_end(), [5.0, 2.0]);
+        assert_eq!(seg.extra()[1], 2.0);
+        assert_eq!(seg.to_raw(), [seg.place(), seg.color(), seg.extra()]);
+    }
+
+    #[test]
+    fn light_sanitizes_invalid_parameters() {
+        let l = Light2d::point(0.0, 0.0, -5.0, 0xffffff, f32::NAN).with_inner_falloff(2.5);
+        assert_eq!(l.radius(), 0.0);
+        assert_eq!(l.color_rgb(), [0.0, 0.0, 0.0]);
+        assert_eq!(l.inner_falloff(), 1.0);
+
+        let l2 = l
+            .with_inner_falloff(f32::NAN)
+            .with_linear_rgb([0.5, -1.0, 1.0], 2.0);
+        assert_eq!(l2.inner_falloff(), 0.0);
+        assert_eq!(l2.color_rgb(), [1.0, 0.0, 2.0]);
+    }
+
+    #[test]
+    fn color_unpack_srgb_and_linear() {
+        assert_eq!(color::unpack_srgb(0x000000), [0.0, 0.0, 0.0]);
+        assert_eq!(color::unpack_srgb(0xffffff), [1.0, 1.0, 1.0]);
+        assert_eq!(color::unpack_linear_rgb(0x000000), [0.0, 0.0, 0.0]);
+
+        let white = color::unpack_linear_rgb(0xffffff);
+        assert!((white[0] - 1.0).abs() < 1e-6);
+        assert!((white[1] - 1.0).abs() < 1e-6);
+        assert!((white[2] - 1.0).abs() < 1e-6);
+
+        // sRGB 0x80 (~0.502) converts to linear ~0.2159, well below 0.502.
+        let srgb_mid = color::unpack_srgb(0x808080);
+        let lin_mid = color::unpack_linear_rgb(0x808080);
+        assert!(lin_mid[0] < srgb_mid[0]);
+        assert!((lin_mid[0] - 0.21586).abs() < 0.001);
+
+        assert_eq!(color::srgb_to_linear(f32::NAN), 0.0);
+        assert_eq!(color::srgb_to_linear(-0.5), 0.0);
+        assert!((color::srgb_to_linear(2.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ambient_daylight_clamps_inputs() {
+        let night = AmbientLight::daylight(0.0, 1.0);
+        let dawn = AmbientLight::daylight(0.5, 1.0);
+        let noon = AmbientLight::daylight(1.0, 1.0);
+
+        assert!(night.rgb[2] > night.rgb[0]);
+        assert!(dawn.rgb[0] > dawn.rgb[2]);
+        assert!(noon.rgb[0] > 0.95);
+        assert_eq!(noon.to_array()[3], 1.0);
+
+        let neg_weather = AmbientLight::daylight(0.8, -2.0);
+        assert_eq!(neg_weather.rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(neg_weather.daylight, 0.8);
+
+        let over_weather = AmbientLight::daylight(1.5, 3.0);
+        assert_eq!(over_weather, noon);
+
+        let nan_case = AmbientLight::daylight(f32::NAN, f32::NAN);
+        assert_eq!(nan_case.rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(nan_case.daylight, 0.0);
+    }
+
+    #[test]
+    fn line_of_sight_dda_and_supercover() {
+        assert!(!shadow::has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 3));
+        assert!(shadow::has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 9));
+
+        // Origin and destination tiles do not occlude, regardless of ray length.
+        assert!(shadow::has_line_of_sight(0.5, 0.5, 5.5, 0.5, |x, _| x == 0 || x == 5));
+        assert!(shadow::has_line_of_sight(0.2, 0.2, 0.8, 0.8, |_, _| true));
+
+        // Thin diagonal wall blocks supercover diagonal ray (no corner-cutting).
+        assert!(!shadow::has_line_of_sight(0.5, 0.5, 1.5, 1.5, |x, y| {
+            (x == 1 && y == 0) || (x == 0 && y == 1)
+        }));
+        assert!(!shadow::has_line_of_sight(0.5, 0.5, 2.5, 2.5, |x, y| {
+            x == 1 && y == 0
+        }));
+
+        // Reversed ray and negative coordinates are symmetric.
+        assert!(!shadow::has_line_of_sight(-0.5, -0.5, -4.5, -2.5, |x, y| {
+            x == -3 && y == -2
+        }));
+        assert!(!shadow::has_line_of_sight(-4.5, -2.5, -0.5, -0.5, |x, y| {
+            x == -3 && y == -2
+        }));
+
+        // Non-finite and overflowing coordinates safely return false.
+        assert!(!shadow::has_line_of_sight(f32::NAN, 0.0, 1.0, 1.0, |_, _| false));
+        assert!(!shadow::has_line_of_sight(0.0, 0.0, f32::INFINITY, 1.0, |_, _| false));
+        assert!(!shadow::has_line_of_sight(0.0, 0.0, f32::MAX, 0.0, |_, _| false));
     }
 }

@@ -1,0 +1,57 @@
+//! Demonstrates `Light2d` descriptors, `AmbientLight::daylight` curves, `BloomConfig`,
+//! and 2D tile-grid shadow visibility with `shadow::has_line_of_sight`.
+
+use light2d::{AmbientLight, BloomConfig, Light2d, shadow};
+
+fn main() {
+    let torch = Light2d::point(3.5, 3.5, 7.0, 0xfbbf24, 1.4).with_inner_falloff(0.25);
+    let searchlight = Light2d::cone(1.5, 1.5, 12.0, 0.4, 0.35, 0xe0f2fe, 2.0);
+    let laser = Light2d::segment(0.5, 6.5, 9.5, 6.5, 2.5, 0x38bdf8, 1.8);
+    let bloom = BloomConfig::default();
+
+    println!(
+        "Lights: {:?} (r={}), {:?} (r={}), {:?} (r={})",
+        torch.kind(),
+        torch.radius(),
+        searchlight.kind(),
+        searchlight.radius(),
+        laser.kind(),
+        laser.radius(),
+    );
+    println!(
+        "Bloom: threshold={}, intensity={}, passes={}",
+        bloom.threshold, bloom.intensity, bloom.passes
+    );
+
+    println!("\nDay/Night Ambient Curve (weather_dim = 1.0):");
+    for step in 0..=4 {
+        let d = step as f32 * 0.25;
+        let amb = AmbientLight::daylight(d, 1.0);
+        println!(
+            "  daylight={:.2} -> rgb=({:.2}, {:.2}, {:.2})",
+            amb.daylight, amb.rgb[0], amb.rgb[1], amb.rgb[2]
+        );
+    }
+
+    println!("\nTile Visibility Map (L = torch, # = wall, . = lit, space = shadow):");
+    fn is_wall(tx: i32, ty: i32) -> bool {
+        (tx == 5 && ty >= 2 && ty <= 5) || (tx == 6 && ty == 2)
+    }
+    let lx = torch.position()[0];
+    let ly = torch.position()[1];
+    for y in 0..8 {
+        let mut row = String::new();
+        for x in 0..12 {
+            if x == 3 && y == 3 {
+                row.push('L');
+            } else if is_wall(x, y) {
+                row.push('#');
+            } else if shadow::has_line_of_sight(lx, ly, x as f32 + 0.5, y as f32 + 0.5, is_wall) {
+                row.push('.');
+            } else {
+                row.push(' ');
+            }
+        }
+        println!("  {}", row);
+    }
+}

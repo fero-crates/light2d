@@ -1,19 +1,40 @@
 //! Benchmarks for `light2d`.
 
-use light2d::{Light2d, has_line_of_sight};
+use std::bench::{Bencher, black_box};
+
+use light2d::{AmbientLight, Light2d, shadow};
 
 #[bench]
-fn bench_raycast_shadows() {
-    let mut visible = 0usize;
-    for y in 0..40 {
-        for x in 0..40 {
-            if has_line_of_sight(20.5, 20.5, x as f32 + 0.5, y as f32 + 0.5, |tx, ty| {
-                tx == 15 && ty > 10 && ty < 30
-            }) {
-                visible += 1;
+fn bench_raycast_shadows(b: &mut Bencher) {
+    b.iter(|| {
+        let mut visible = 0usize;
+        for y in 0..40 {
+            for x in 0..40 {
+                if shadow::has_line_of_sight(
+                    20.5,
+                    20.5,
+                    x as f32 + 0.5,
+                    y as f32 + 0.5,
+                    |tx, ty| tx == 15 && ty > 10 && ty < 30,
+                ) {
+                    visible += 1;
+                }
             }
         }
-    }
-    let _ = Light2d::point(20.5, 20.5, 14.0, 0xffffff, 1.0);
-    assert!(visible > 0);
+        black_box(visible)
+    });
+}
+
+#[bench]
+fn bench_light_and_ambient_packing(b: &mut Bencher) {
+    b.iter(|| {
+        let mut acc = 0.0f32;
+        for i in 0..256u32 {
+            let x = i as f32;
+            let p = Light2d::point(x, x * 0.5, 14.0, 0xfbbf24, 1.2).with_inner_falloff(0.2);
+            let a = AmbientLight::daylight((i as f32) / 255.0, 0.9);
+            acc += p.color_rgb()[0] + a.rgb[0];
+        }
+        black_box(acc)
+    });
 }
