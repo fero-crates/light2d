@@ -5,7 +5,7 @@ description = "2D dynamic lighting descriptors, feathered segment lights, ambien
 license = "MIT"
 repository = "https://github.com/fero-crates/light2d"
 authors = ["Fero Contributors"]
-categories = ["game-development", "rendering"]
+categories = ["game-development", "graphics"]
 keywords = ["lighting", "2d-light", "bloom", "shadows", "game"]
 
 [dependencies]
